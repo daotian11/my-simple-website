@@ -1,0 +1,251 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<title>Three.js 粒子手势交互（优化版）</title>
+<style>
+    body { margin: 0; overflow: hidden; background: black; }
+    #info {
+        position: absolute;
+        top: 10px;
+        left: 10px;
+        color: white;
+        font-family: sans-serif;
+        font-size: 14px;
+        pointer-events: none;
+    }
+</style>
+</head>
+<body>
+
+<div id="info">
+    ☝️ 食指：奚辰龙 ｜ ✌️ 食+中：暴富 ｜ ✋ 张合：扩散
+</div>
+
+<video id="input_video" style="display:none;"></video>
+
+<script src="https://cdn.jsdelivr.net/npm/three@0.150.0/build/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+
+<script>
+// =======================================================
+// 一、Three.js 场景
+// =======================================================
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(70, window.innerWidth / window.innerHeight, 0.1, 1000);
+camera.position.z = 18;
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(window.innerWidth, window.innerHeight);
+document.body.appendChild(renderer.domElement);
+
+// =======================================================
+// 二、粒子系统 (优化：增加粒子数，添加颜色属性)
+// =======================================================
+const particleCount = 20000; // 粒子数量增加
+const geometry = new THREE.BufferGeometry();
+const positions = new Float32Array(particleCount * 3);
+const targets   = new Float32Array(particleCount * 3);
+const colors    = new Float32Array(particleCount * 3); // 新增颜色数组
+
+for (let i = 0; i < particleCount; i++) {
+    // 初始位置
+    positions[i * 3]    = (Math.random() - 0.5) * 20;
+    positions[i * 3 + 1] = (Math.random() - 0.5) * 20;
+    positions[i * 3 + 2] = (Math.random() - 0.5) * 20;
+
+    // 初始目标位置
+    targets[i * 3]    = positions[i * 3];
+    targets[i * 3 + 1] = positions[i * 3 + 1];
+    targets[i * 3 + 2] = positions[i * 3 + 2];
+
+    // 设置随机颜色 (HSL，饱和度和亮度稍高)
+    const color = new THREE.Color();
+    color.setHSL(Math.random(), 0.7, 0.8); 
+    colors[i * 3]    = color.r;
+    colors[i * 3 + 1] = color.g;
+    colors[i * 3 + 2] = color.b;
+}
+
+geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3)); // 设置颜色属性
+
+const material = new THREE.PointsMaterial({
+    // 启用顶点颜色，移除单色设置
+    size: 0.1, // 增大粒子大小，更绚丽
+    transparent: true,
+    blending: THREE.AdditiveBlending, // 保持叠加混合，产生辉光
+    vertexColors: true // 启用顶点颜色
+});
+
+const points = new THREE.Points(geometry, material);
+scene.add(points);
+
+// =======================================================
+// 三、文字采样 (优化：提高 Canvas 分辨率和字体大小，提高清晰度)
+// =======================================================
+function getTextPoints(text) {
+    const c = document.createElement('canvas');
+    const ctx = c.getContext('2d');
+    c.width = c.height = 256; // 提高分辨率
+
+    ctx.fillStyle = 'white';
+    ctx.font = 'bold 80px Arial'; // 提高字体大小
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(text, 128, 128); // 居中绘制
+
+    const data = ctx.getImageData(0, 0, 256, 256).data;
+    const pts = [];
+
+    for (let y = 0; y < 256; y++) {
+        for (let x = 0; x < 256; x++) {
+            if (data[(y * 256 + x) * 4] > 128) {
+                pts.push({
+                    x: (x - 128) * 0.08, // 调整缩放因子
+                    y: (128 - y) * 0.08  // 调整缩放因子
+                });
+            }
+        }
+    }
+    return pts;
+}
+
+const shapeName = getTextPoints("奚辰龙");
+const shapeRich = getTextPoints("暴富");
+
+// =======================================================
+// 四、手势识别（稳定版）
+// =======================================================
+const GESTURE = { NONE: 0, NAME: 1, RICH: 2 };
+let currentGesture = GESTURE.NONE;
+let gestureCnt = 0;
+const CONFIRM_FRAMES = 6;
+
+let spreadFactor = 1.2;
+
+// 手指是否抬起（工程级）
+function fingerUp(tip, pip, wrist) {
+    const d1 = Math.hypot(tip.x - wrist.x, tip.y - wrist.y);
+    const d2 = Math.hypot(pip.x - wrist.x, pip.y - wrist.y);
+    return d1 > d2 * 1.15;
+}
+
+function detectGesture(i, m, r, p) {
+    if (i && !m && !r && !p) return GESTURE.NAME;
+    if (i && m && !r && !p)  return GESTURE.RICH;
+    return GESTURE.NONE;
+}
+
+// =======================================================
+// 五、MediaPipe Hands
+// =======================================================
+const video = document.getElementById('input_video');
+
+const hands = new Hands({
+    locateFile: file => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
+});
+
+hands.setOptions({
+    maxNumHands: 1,
+    modelComplexity: 1,
+    minDetectionConfidence: 0.6,
+    minTrackingConfidence: 0.6
+});
+
+hands.onResults(results => {
+    if (!results.multiHandLandmarks?.length) {
+        // 如果没有手部，让粒子随机游动
+        for (let i = 0; i < particleCount; i++) {
+            targets[i*3]     += (Math.random() - 0.5) * 0.02;
+            targets[i*3 + 1] += (Math.random() - 0.5) * 0.02;
+            targets[i*3 + 2] += (Math.random() - 0.5) * 0.02; // 增加Z轴随机性
+        }
+        return;
+    }
+
+    const lm = results.multiHandLandmarks[0];
+    const wrist = lm[0];
+
+    // -------- 手指状态 --------
+    const indexUp  = fingerUp(lm[8],  lm[6],  wrist);
+    const middleUp = fingerUp(lm[12], lm[10], wrist);
+    const ringUp   = fingerUp(lm[16], lm[14], wrist);
+    const pinkyUp  = fingerUp(lm[20], lm[18], wrist);
+
+    // -------- 张合度（低通滤波） --------
+    // 使用中指指尖与手腕的距离作为张合度衡量，更稳定
+    const dist = Math.hypot(lm[12].x - wrist.x, lm[12].y - wrist.y);
+    const targetSpread = THREE.MathUtils.clamp(dist * 4, 0.6, 3.0);
+    spreadFactor += (targetSpread - spreadFactor) * 0.15;
+
+    // -------- 手势状态机 --------
+    const detected = detectGesture(indexUp, middleUp, ringUp, pinkyUp);
+
+    if (detected === currentGesture) {
+        gestureCnt = 0;
+    } else {
+        gestureCnt++;
+        if (gestureCnt > CONFIRM_FRAMES) {
+            currentGesture = detected;
+            gestureCnt = 0;
+        }
+    }
+
+    // -------- 更新粒子目标 --------
+    let shape = null;
+    if (currentGesture === GESTURE.NAME) shape = shapeName;
+    if (currentGesture === GESTURE.RICH) shape = shapeRich;
+
+    if (shape) {
+        // 粒子数量大于形状点数时，循环使用形状点
+        for (let i = 0; i < particleCount; i++) {
+            const p = shape[i % shape.length];
+            targets[i*3]     = p.x * spreadFactor;
+            targets[i*3 + 1] = p.y * spreadFactor;
+            targets[i*3 + 2] = 0;
+        }
+    } else {
+        // 随机游动
+        for (let i = 0; i < particleCount; i++) {
+            targets[i*3]     += (Math.random() - 0.5) * 0.02;
+            targets[i*3 + 1] += (Math.random() - 0.5) * 0.02;
+            targets[i*3 + 2] += (Math.random() - 0.5) * 0.02; // 增加Z轴随机性
+        }
+    }
+});
+
+const cam = new Camera(video, {
+    onFrame: async () => await hands.send({ image: video }),
+    width: 640,
+    height: 480
+});
+cam.start();
+
+// =======================================================
+// 六、动画循环 (优化：加快粒子移动速度)
+// =======================================================
+function animate() {
+    requestAnimationFrame(animate);
+    const arr = geometry.attributes.position.array;
+
+    for (let i = 0; i < arr.length; i++) {
+        // 加快速度，提高响应性
+        arr[i] += (targets[i] - arr[i]) * 0.15; 
+    }
+
+    geometry.attributes.position.needsUpdate = true;
+    renderer.render(scene, camera);
+}
+animate();
+
+// =======================================================
+window.addEventListener('resize', () => {
+    camera.aspect = window.innerWidth / window.innerHeight;
+    camera.updateProjectionMatrix();
+    renderer.setSize(window.innerWidth, window.innerHeight);
+});
+</script>
+</body>
+</html>
